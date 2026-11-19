@@ -54,6 +54,7 @@ def block_align(channels: int, bit_depth: int) -> int:
         )
     return channels * (bit_depth // 8)
 
+
 def amplitude_from_dbfs(level_db: float) -> float:
     if isinstance(level_db, bool) or not isinstance(level_db, (int, float)):
         raise CaptureError(f"level_db is {level_db!r}, which is not a number.")
@@ -63,6 +64,7 @@ def amplitude_from_dbfs(level_db: float) -> float:
 def full_scale_range_db(bit_depth: int) -> float:
     _positive_int(bit_depth, "bit_depth")
     return bit_depth * DB_PER_BIT
+
 
 def level_report(
     peak: float, rms: float, clipped: int, samples: int
@@ -107,9 +109,6 @@ def level_report(
     }
 
 
-
-
-# Edit these
 def wav_bytes(
     sample_rate: int,
     channels: int,
@@ -117,39 +116,137 @@ def wav_bytes(
     seconds: float,
     header_bytes: int = WAV_HEADER_BYTES,
 ) -> dict[str, Any]:
-    pass
+    """Return the PCM file size for a duration rounded to whole frames."""
+    _positive_int(sample_rate, "sample_rate")
+    _positive_int(header_bytes, "header_bytes")
+    if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+            or not math.isfinite(seconds) or seconds < 0):
+        raise CaptureError(f"seconds is {seconds!r}; expected a finite, nonnegative duration.")
+
+    stride = block_align(channels, bit_depth)
+    samples = round(sample_rate * seconds)
+    data_bytes = samples * stride
+    return {
+        "samples": samples,
+        "block_align": stride,
+        "byte_rate": sample_rate * stride,
+        "data_bytes": data_bytes,
+        "header_bytes": header_bytes,
+        "total_bytes": header_bytes + data_bytes,
+    }
 
 
 def duration_from_bytes(
     data_bytes: int, sample_rate: int, channels: int, bit_depth: int
 ) -> dict[str, Any]:
-    pass
+    """Measure the duration of complete frames and report any extra bytes."""
+    _positive_int(sample_rate, "sample_rate")
+    if isinstance(data_bytes, bool) or not isinstance(data_bytes, int) or data_bytes < 0:
+        raise CaptureError(f"data_bytes is {data_bytes!r}; expected a nonnegative byte count.")
+
+    samples, remainder = divmod(data_bytes, block_align(channels, bit_depth))
+    return {
+        "samples": samples,
+        "seconds": samples / sample_rate,
+        "remainder": remainder,
+        "whole": remainder == 0,
+    }
 
 
 def header_consistency(
     header: dict[str, Any], audio: dict[str, Any]
 ) -> dict[str, Any]:
-    pass
+    """Compare the recorded format with the session and recompute its duration."""
+    mismatches = [
+        {"field": field, "header": header[field], "session": audio[field]}
+        for field in CHOICES_IN_HEADER
+        if header[field] != audio[field]
+    ]
+    return {
+        "agree": not mismatches,
+        "mismatches": mismatches,
+        "duration": duration_from_bytes(
+            header["data_bytes"], header["sample_rate"], header["channels"],
+            header["bit_depth"],
+        ),
+        "stated_seconds": audio["seconds"],
+    }
+
 
 def dbfs(amplitude: float) -> float | None:
-    pass
+    """Convert a normalized amplitude to dBFS, with None for silence."""
+    if (isinstance(amplitude, bool) or not isinstance(amplitude, (int, float))
+            or not 0.0 <= amplitude <= 1.0):
+        raise CaptureError(f"amplitude is {amplitude!r}; expected a number in [0, 1].")
+    if amplitude == 0.0:
+        return None
+    return 20.0 * math.log10(amplitude)
 
 
 def bits_in_use(peak_dbfs: float | None, bit_depth: int) -> float:
+    """Return the bit depth reached by the peak level."""
     _positive_int(bit_depth, "bit_depth")
-    pass
+    if peak_dbfs is None:
+        return 0.0
+    return max(0.0, bit_depth + peak_dbfs / DB_PER_BIT)
 
 
 def level_sentence(level: dict[str, Any]) -> str:
-    pass
+    """Format level measurements and include clipping when present."""
+    if level["silent"]:
+        return "digital silence (all samples are zero)"
+
+    sentence = f"peak {level['peak_dbfs']:.2f} dBFS"
+    if level["rms_dbfs"] is None:
+        sentence += ", RMS below measurable level, crest unavailable"
+    else:
+        sentence += f", RMS {level['rms_dbfs']:.2f} dBFS, crest {level['crest_db']:.2f} dB"
+    if level["clipped"]:
+        sentence += f", {level['clipped']} clipped ({level['clip_rate']:.3%})"
+    return sentence
 
 
 def record_gaps(record: dict[str, Any]) -> dict[str, Any]:
-    pass
+    """Check which of the thirteen capture choices the record supplies."""
+    present = []
+    missing = []
+    blank = []
+    for field in THIRTEEN_CHOICES:
+        if field not in record:
+            missing.append(field)
+            continue
+        value = record[field]
+        if value is None or (isinstance(value, str) and not value.strip()):
+            blank.append(field)
+        else:
+            present.append(field)
+
+    return {
+        "present": present,
+        "missing": missing,
+        "blank": blank,
+        "complete": not (missing or blank),
+        "in_header": list(CHOICES_IN_HEADER),
+        "hand_written": [field for field in THIRTEEN_CHOICES if field not in CHOICES_IN_HEADER],
+    }
 
 
 def record_sentence(gaps: dict[str, Any]) -> str:
-    pass
+    """Summarize the capture choices or name the outstanding fields."""
+    total = len(THIRTEEN_CHOICES)
+    if gaps["complete"]:
+        return (
+            f"all {total} choices are named "
+            f"({len(gaps['in_header'])} in the WAV header, "
+            f"{len(gaps['hand_written'])} handwritten)"
+        )
+
+    parts = [f"{len(gaps['present'])} of {total} choices are named"]
+    for status in ("missing", "blank"):
+        fields = gaps[status]
+        if fields:
+            parts.append(f"{len(fields)} {status} ({', '.join(fields)})")
+    return "; ".join(parts)
 
 
 # =====================================================================
@@ -176,6 +273,8 @@ def _parse_wav(path: Path) -> tuple[dict[str, Any], bytes]:
 
             if chunk_id == b"fmt ":
                 fmt_payload = f.read(chunk_size)
+                if len(fmt_payload) != chunk_size or chunk_size < 16:
+                    raise CaptureError(f"Invalid fmt chunk in {path.name}")
                 audio_format, channels, sample_rate, byte_rate, ba, bit_depth = (
                     struct.unpack("<HHIIHH", fmt_payload[:16])
                 )
@@ -191,6 +290,11 @@ def _parse_wav(path: Path) -> tuple[dict[str, Any], bytes]:
             elif chunk_id == b"data":
                 header["data_bytes"] = chunk_size
                 data_bytes = f.read(chunk_size)
+                if len(data_bytes) != chunk_size:
+                    raise CaptureError(
+                        f"Truncated data chunk in {path.name}: "
+                        f"expected {chunk_size} bytes, read {len(data_bytes)}."
+                    )
                 if chunk_size % 2 == 1:
                     f.seek(1, 1)
             else:
@@ -233,6 +337,8 @@ def run_analysis(
     )
 
     # 2. Extract amplitudes as floats in [0, 1]
+    if dur_info["remainder"]:
+        raw_bytes = raw_bytes[:-dur_info["remainder"]]
     samples_count = dur_info["samples"] * header["channels"]
     bit_depth = header["bit_depth"]
     max_val = float((1 << (bit_depth - 1)) - 1)
@@ -311,7 +417,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run Stages A, B, and E analysis on a .wav file and export to JSON."
     )
-    parser.add_argument("wav_path", type=str, help="Path to input .wav file")
+    parser.add_argument(
+        "wav_path", type=Path, nargs="?", default=Path(__file__).with_name("test_voice.wav"),
+        help="Path to input .wav file (default: the bundled test_voice.wav)",
+    )
     parser.add_argument(
         "-o",
         "--output",
@@ -321,7 +430,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    input_file = Path(args.wav_path)
+    input_file = args.wav_path
     if not input_file.exists():
         raise FileNotFoundError(f"File not found: {input_file}")
 
@@ -338,9 +447,9 @@ def main() -> None:
 
     print(f"Results written to: {output_file}")
     print(f"Sentence: {results['verdicts']['level_sentence']}")
-    print(
-        f"Bits in use: {results['resolution']['bits_in_use']} of {results['wav_structure']['block_align'] * 8 // results['wav_structure']['block_align']} bits"
-    )
+    resolution = results["resolution"]
+    bit_depth = round(resolution["full_scale_range_db"] / DB_PER_BIT)
+    print(f"Bits in use: {resolution['bits_in_use']} of {bit_depth} bits")
 
 
 if __name__ == "__main__":
