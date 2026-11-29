@@ -10,6 +10,11 @@ import wave
 from datetime import datetime, timezone
 from pathlib import Path
 
+if __package__:
+    from .schema import SchemaError, _validate_plan
+else:
+    from schema import SchemaError, _validate_plan
+
 SCHEMA_VERSION = "1.0"
 LAB = "lab11"
 
@@ -170,10 +175,6 @@ REQUIRED_EVENTS = ("collar_s", "predicted_s", "truth_s", "log")
 
 FINDING_STATUSES = ("ok", "note", "warn", "fail")
 VERDICT_RESULTS = ("pass", "fail", "unknown")
-
-
-class SchemaError(ValueError):
-    """A document this module refuses to call a session or a report."""
 
 
 def _need(doc: Any, keys: tuple[str, ...], what: str) -> None:
@@ -415,14 +416,6 @@ def exit_code(verdicts: list[dict[str, Any]]) -> int:
     if any(r == "unknown" for r in results):
         return EXIT_UNKNOWN
     return EXIT_OK
-
-#######################################################
-######## Students start editing from here ##############
-#######################################################
-
-def _validate_plan(plan: Any) -> None:
-    pass
-
 
 #######################################################
 ######## Starting Main function #######################

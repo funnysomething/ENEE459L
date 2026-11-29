@@ -7,6 +7,7 @@ import json
 import math
 import sys
 import wave
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -53,12 +54,11 @@ def _times(seq, what: str) -> list:
     for i, v in enumerate(seq):
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             raise EventError(f"{what}[{i}] is {v!r}, which is not a number.")
-        t = float(v)
-        if t < 0.0:
+        if not 0.0 <= v < math.inf:
             raise EventError(
-                f"{what}[{i}] is {t}. An onset is seconds from the start of "
-                "the stream."
+                f"{what}[{i}] is {v!r}; expected a finite, non-negative onset."
             )
+        t = float(v)
         if last is not None and t < last:
             raise EventError(
                 f"{what} is not sorted: {t} follows {last}. Every matcher in "
@@ -80,14 +80,13 @@ def _scores(seq, what: str) -> list:
     for i, v in enumerate(seq):
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             raise EventError(f"{what}[{i}] is {v!r}, which is not a number.")
-        f = float(v)
-        if f < 0.0 or f > 1.0:
+        if not 0.0 <= v <= 1.0:
             raise EventError(
-                f"{what}[{i}] is {f}. Scores here are in [0, 1]; a value "
+                f"{what}[{i}] is {v!r}. Scores here are in [0, 1]; a value "
                 "outside it is a logit or a percentage, and both look like a "
                 "confident model from here."
             )
-        out.append(f)
+        out.append(float(v))
     return out
 
 
@@ -342,16 +341,90 @@ def trade_sentence(trade: dict) -> str:
 #######################################################
 
 def k_of_n(flags, k: int, n: int) -> list:
-    pass
+    if (any(isinstance(v, bool) or not isinstance(v, int) for v in (k, n))
+            or not 1 <= k <= n):
+        raise EventError(f"Expected integer vote counts with 1 <= k <= n, got {k!r} of {n!r}.")
+
+    seq = _flags(flags, "flags")
+    votes = 0
+    result = []
+    for index, flag in enumerate(seq):
+        votes += flag
+        if index >= n:
+            votes -= seq[index - n]
+        result.append(votes >= k)
+    return result
 
 def hysteresis(values, enter: float, leave: float) -> list:
-    pass
+    enter, leave = _scores((enter, leave), "thresholds")
+    if leave > enter:
+        raise EventError(f"leave ({leave}) exceeds enter ({enter}).")
+
+    active = False
+    result = []
+    for score in _scores(values, "values"):
+        active = score >= (leave if active else enter)
+        result.append(active)
+    return result
 
 def match_events(predicted_s, truth_s, collar_s: float) -> dict:
-    pass
+    if (isinstance(collar_s, bool) or not isinstance(collar_s, (int, float))
+            or not 0.0 <= collar_s < math.inf):
+        raise EventError(f"collar_s is {collar_s!r}; expected finite, non-negative seconds.")
+
+    predictions = _times(predicted_s, "predicted_s")
+    truths = _times(truth_s, "truth_s")
+    used = set()
+    matches = []
+    for truth in truths:
+        lower, upper = truth - collar_s, truth + collar_s
+        if collar_s > 0.0:
+            # Round the bounds outward by one float step to include endpoints.
+            lower = math.nextafter(lower, -math.inf)
+            upper = math.nextafter(upper, math.inf)
+        best_index = None
+        best_distance = math.inf
+        for index in range(bisect_left(predictions, lower), bisect_right(predictions, upper)):
+            if index in used:
+                continue
+            distance = abs(predictions[index] - truth)
+            if distance > collar_s and not math.isclose(distance, collar_s, rel_tol=1e-12):
+                continue
+            if (distance < best_distance
+                    and not math.isclose(distance, best_distance, rel_tol=1e-12)):
+                best_index = index
+                best_distance = distance
+        if best_index is not None:
+            used.add(best_index)
+            prediction = predictions[best_index]
+            matches.append({"truth_s": truth, "predicted_s": prediction, "delta_s": prediction - truth})
+
+    hits = len(matches)
+    return {
+        "matches": matches,
+        "hits": hits,
+        "misses": len(truths) - hits,
+        "false_alarms": len(predictions) - hits,
+        "collar_s": float(collar_s),
+    }
 
 def refractory(flags, hop_s: float, refractory_s: float) -> list:
-    pass
+    """Return accepted rising-edge indices for conversion with onsets_seconds."""
+    if (isinstance(hop_s, bool) or not isinstance(hop_s, (int, float))
+            or not 0.0 < hop_s < math.inf):
+        raise EventError(f"hop_s is {hop_s!r}; expected finite, positive seconds.")
+    if (isinstance(refractory_s, bool) or not isinstance(refractory_s, (int, float))
+            or not 0.0 <= refractory_s < math.inf):
+        raise EventError(f"refractory_s is {refractory_s!r}; expected finite, non-negative seconds.")
+
+    accepted = []
+    for index in rising_edges(flags):
+        if accepted:
+            gap_s = (index - accepted[-1]) * hop_s
+            if gap_s < refractory_s and not math.isclose(gap_s, refractory_s, rel_tol=1e-12):
+                continue
+        accepted.append(index)
+    return accepted
 
 
 #######################################################
@@ -362,6 +435,9 @@ def _extract_audio_and_scores(
     wav_path: Path, window_s: float = 1.0, hop_s: float = 0.1
 ) -> tuple[dict, list[float]]:
     """Extract schema-compliant audio metadata and normalized [0, 1] RMS scores."""
+    if not 0.0 < hop_s <= window_s < math.inf:
+        raise EventError("Expected finite audio window and hop with 0 < hop_s <= window_s.")
+
     sha256 = hashlib.sha256(wav_path.read_bytes()).hexdigest()
 
     with wave.open(str(wav_path), "rb") as wf:
@@ -545,11 +621,7 @@ def main() -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_MALFORMED
 
-    # Remove the four null stage keys before writing the JSON file
-    null_stage_keys = {"stream", "scores", "timing", "quiet"}
-    output_doc = {k: v for k, v in session_doc.items() if k not in null_stage_keys}
-
-    args.output.write_text(json.dumps(output_doc, indent=2) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(session_doc, indent=2) + "\n", encoding="utf-8")
     print(f"Saved Stage E events session JSON to {args.output}")
     return EXIT_OK
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 SCHEMA_VERSION = "1.0"
@@ -199,8 +200,8 @@ def _count(v: Any, what: str) -> int:
 
 
 def _number(v: Any, what: str) -> float:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        raise SchemaError(f"{what} is {v!r}, which is not a number.")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise SchemaError(f"{what} is {v!r}, which is not a finite number.")
     return float(v)
 
 

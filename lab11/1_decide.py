@@ -39,18 +39,7 @@ class DecideError(ValueError):
 
 
 def _score_list(values, what: str) -> list:
-    out = []
-    for i, v in enumerate(values):
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
-            raise DecideError(f"{what}[{i}] is {v!r}, which is not a number.")
-        f = float(v)
-        if f < 0.0 or f > 1.0:
-            raise DecideError(
-                f"{what}[{i}] is {f}. Scores here are in [0, 1]; a value "
-                "outside it is a logit or a percentage, and both look like a "
-                "confident model from here."
-            )
-        out.append(f)
+    out = [_check_score(v, f"{what}[{i}]") for i, v in enumerate(values)]
     if not out:
         raise DecideError(f"{what} is empty.")
     return out
@@ -59,14 +48,13 @@ def _score_list(values, what: str) -> list:
 def _check_score(v: float, what: str) -> float:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise DecideError(f"{what} is {v!r}, which is not a number.")
-    f = float(v)
-    if f < 0.0 or f > 1.0:
-        raise DecideError(f"{what} is {f}; must be in [0, 1].")
-    return f
+    if not 0.0 <= v <= 1.0:
+        raise DecideError(f"{what} is {v!r}; must be in [0, 1].")
+    return float(v)
 
 
 def _check_pos(v: float, what: str) -> float:
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < math.inf:
         raise DecideError(f"{what} is {v!r}; must be > 0.")
     return float(v)
 
@@ -260,11 +248,45 @@ def base_rate_sentence(pr: dict) -> str:
 #######################################################
 
 def confusion(values, labels, threshold: float) -> dict:
-    pass
+    predicted = apply_threshold(values, threshold)
+    actual = list(labels)
+    if len(predicted) != len(actual):
+        raise DecideError("values and labels must have the same length.")
+
+    tp = fp = tn = fn = 0
+    for index, (fires, label) in enumerate(zip(predicted, actual)):
+        if (isinstance(label, bool) or not isinstance(label, int)
+                or label not in (0, 1)):
+            raise DecideError(f"labels[{index}] is {label!r}; expected integer 0 or 1.")
+        if label == 1:
+            tp += fires
+            fn += not fires
+        else:
+            fp += fires
+            tn += not fires
+
+    return {"tp": tp, "fp": fp, "tn": tn, "fn": fn, "windows": len(actual)}
 
 
 def rates(cm: dict) -> dict:
-    pass
+    counts = {key: cm[key] for key in ("tp", "fp", "tn", "fn")}
+    for key, count in counts.items():
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise DecideError(f"{key} is {count!r}; expected a non-negative integer.")
+
+    tp, fp, tn, fn = counts.values()
+    positive = tp + fn
+    negative = fp + tn
+    fired = tp + fp
+    f1_denominator = positive + fired
+    recall = tp / positive if positive else None
+    return {
+        "tpr": recall,
+        "fpr": fp / negative if negative else None,
+        "precision": tp / fired if fired else None,
+        "recall": recall,
+        "f1": 2 * tp / f1_denominator if f1_denominator else None,
+    }
 
 
 def precision_at_base_rate(
@@ -274,7 +296,33 @@ def precision_at_base_rate(
     positives_per_event: int,
     hop_s: float,
 ) -> dict:
-    pass
+    tpr = _check_score(tpr, "tpr")
+    fpr = _check_score(fpr, "fpr")
+    hop = _check_pos(hop_s, "hop_s")
+    if (isinstance(events_per_hour, bool) or not isinstance(events_per_hour, int)
+            or events_per_hour < 0):
+        raise DecideError("events_per_hour must be a non-negative integer.")
+    if (isinstance(positives_per_event, bool) or not isinstance(positives_per_event, int)
+            or positives_per_event <= 0):
+        raise DecideError("positives_per_event must be a positive integer.")
+
+    decisions_per_hour = SECONDS_PER_HOUR / hop
+    positive_windows = events_per_hour * positives_per_event
+    if positive_windows > decisions_per_hour:
+        raise DecideError("Positive windows exceed total decisions per hour.")
+    negative_windows = decisions_per_hour - positive_windows
+    expected_tp = tpr * positive_windows
+    expected_fp = fpr * negative_windows
+    fires = expected_tp + expected_fp
+    return {
+        "decisions_per_hour": decisions_per_hour,
+        "positive_windows": positive_windows,
+        "negative_windows": negative_windows,
+        "expected_tp": expected_tp,
+        "expected_fp": expected_fp,
+        "precision": expected_tp / fires if fires else None,
+        "base_rate": positive_windows / decisions_per_hour,
+    }
 
 
 #######################################################
@@ -286,6 +334,11 @@ def _extract_audio_and_scores(
     wav_path: Path, window_s: float = 1.0, hop_s: float = 0.1
 ) -> tuple[dict, list[float]]:
     """Extract schema-compliant audio metadata and normalized [0, 1] RMS scores."""
+    window_s = _check_pos(window_s, "window_s")
+    hop_s = _check_pos(hop_s, "hop_s")
+    if hop_s > window_s:
+        raise DecideError("hop_s must be at most window_s.")
+
     sha256 = hashlib.sha256(wav_path.read_bytes()).hexdigest()
 
     with wave.open(str(wav_path), "rb") as wf:
