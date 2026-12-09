@@ -150,17 +150,43 @@ def rms_skew_ms(hop_ms: float, frame_ms_: float) -> float:
 
 
 def quantisation_floor(hop_ms: float, frame_ms_: float) -> dict[str, Any]:
-    pass
+    worst = worst_case_skew_ms(hop_ms, frame_ms_)
+    rms = rms_skew_ms(hop_ms, frame_ms_)
+    wider, narrower = max(hop_ms, frame_ms_), min(hop_ms, frame_ms_)
+    return {
+        "worst_case_ms": worst,
+        "rms_ms": rms,
+        "ratio": worst / rms,
+        "dominant": "hop" if hop_ms >= frame_ms_ else "frame",
+        "dominant_share": 1.0 / (1.0 + (narrower / wider) ** 2),
+    }
 
 
 def stamp_triple(capture_s: float, available_s: float,
                  decided_s: float) -> dict[str, float]:
-    pass
+    capture = _nonneg(capture_s, "capture_s")
+    available = _nonneg(available_s, "available_s")
+    decided = _nonneg(decided_s, "decided_s")
+    if not capture <= available <= decided:
+        raise ClockError("Timestamps must satisfy capture_s <= available_s <= decided_s.")
+    return {
+        "capture_s": capture,
+        "available_s": available,
+        "decided_s": decided,
+        "to_available_ms": (available - capture) * MS_PER_S,
+        "to_decided_ms": (decided - available) * MS_PER_S,
+        "total_ms": (decided - capture) * MS_PER_S,
+    }
 
 
 def clock_agreement_ms(readings_a: Sequence[float],
                        readings_b: Sequence[float]) -> float:
-    pass
+    if len(readings_a) == 0 or len(readings_a) != len(readings_b):
+        raise ClockError("Clock readings must be non-empty and paired one-to-one.")
+    return MS_PER_S * max(
+        abs(_finite(a, f"readings_a[{i}]") - _finite(b, f"readings_b[{i}]"))
+        for i, (a, b) in enumerate(zip(readings_a, readings_b))
+    )
 
 
 def queue_ms(capture_s: float, available_s: float) -> float:

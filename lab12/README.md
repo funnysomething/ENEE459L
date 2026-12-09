@@ -52,7 +52,7 @@ To record audio and CSI camera motion events simultaneously on the exact same `t
 ```bash
 python3 capture_av.py --alsa-device plughw:0,0 --sensor-id 0 --duration 15 --threshold 2.5
 ```
-   - `--alsa-device`: Your ALSA microphone identifier from `arecord -l` (if omitted, `capture_av.py` auto-detects the first USB audio capture device).
+   - `--alsa-device`: Your ALSA microphone identifier from `arecord -l`.
    - `--sensor-id`: CSI camera port index (`0` for `CAM0` / `/dev/video0`, `1` for `CAM1`).
    - `--duration`: Total capture duration in seconds.
    - `--threshold`: Frame-to-frame mean pixel intensity difference required to trigger a vision event (lower this value to `1.5`–`3.0` if small hand/object motions are missed; raise it if background flicker causes false triggers).
@@ -85,12 +85,17 @@ git push origin main
 ```bash
 cd lab12/
 
-# 1. Run clock verification and quantisation floor analysis
-python3 0_clock.py recording.wav -o clock_report.json
+# 1. Reproduce the sample clock report using its WAV and measured elapsed time
+python3 0_clock.py test_voice.wav --elapsed-s 9.995 -o clock_report.json
 
 # 2. Run A/V skew calibration and window coverage checks
 python3 1_skew.py recording.wav -v vision_events.json -o calibration_output.json
 ```
+
+For a fresh synchronized capture, run the clock command on its `recording.wav`
+with `--elapsed-s` set to the value of `elapsed_wall_s` in its
+`capture_meta.json`. Run the skew command with that capture's
+`vision_events.json` and pass `--meta` if the metadata is in another directory.
 
 ## How to Debug your code
 

@@ -310,15 +310,41 @@ def residual_against_floor(residual_ms_: float, residual_rms_ms: float,
 
 
 def window_covers_residual(window_s: float, residual_ms_: float) -> dict[str, Any]:
-    pass
+    window_ms = _positive(window_s, "window_s") * MS_PER_S
+    residual = _positive(residual_ms_, "residual_ms")
+    margin = window_ms / residual
+    return {
+        "window_ms": window_ms,
+        "residual_ms": residual,
+        "margin": margin,
+        "covers": window_ms > residual,
+        "comfortable": margin >= COMFORTABLE_MARGIN,
+    }
 
 
 def coverage(half_width_ms: float, hop_ms: float, frame_ms: float) -> float:
-   pass
+    width = _nonneg(half_width_ms, "half_width_ms")
+    knee = coverage_knee(hop_ms, frame_ms)
+    narrower, wider = sorted((hop_ms, frame_ms))
+    if width <= knee["plateau_ends_ms"]:
+        return 2.0 * width / wider
+    if width >= knee["full_ms"]:
+        return 1.0
+    # Outside the window, the two triangular tails have equal area.
+    tail_width = knee["full_ms"] - width
+    return 1.0 - (tail_width / narrower) * (tail_width / wider)
 
 
 def coverage_knee(hop_ms: float, frame_ms: float) -> dict[str, float]:
-    pass
+    narrower, wider = sorted((
+        _positive(hop_ms, "hop_ms"), _positive(frame_ms, "frame_ms")
+    ))
+    plateau = (wider - narrower) / 2.0
+    return {
+        "plateau_ends_ms": plateau,
+        "full_ms": wider / 2.0 + narrower / 2.0,
+        "coverage_at_plateau": 2.0 * plateau / wider,
+    }
 
 
 def uncompensated_half_window_ms(skew_ms: float, residual_ms_: float) -> float:
