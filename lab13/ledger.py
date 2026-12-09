@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Iterable, Sequence
 
-from schema import (BYTES_PER_INDEX_UINT16, BYTES_PER_LOGIT_FP16,
-                     SESSION_MINUTES, STEP_RECONCILE_TOL, SchemaError)
+if __package__:
+    from .schema import (BYTES_PER_INDEX_UINT16, BYTES_PER_LOGIT_FP16,
+                         SESSION_MINUTES, STEP_RECONCILE_TOL, SchemaError)
+else:
+    from schema import (BYTES_PER_INDEX_UINT16, BYTES_PER_LOGIT_FP16,
+                        SESSION_MINUTES, STEP_RECONCILE_TOL, SchemaError)
 
 import json
 from pathlib import Path
@@ -317,23 +322,98 @@ def reconcile(teacher_gflops: float, student_gflops: float,
               step_ms_plain_measured: float, cache_used: bool = False,
               epochs: int = 1,
               tol: float = STEP_RECONCILE_TOL) -> dict[str, Any]:
-    pass
+    if not math.isfinite(tol) or tol < 0.0:
+        raise SchemaError("The reconciliation tolerance must be finite and non-negative.")
+    measured = _pos(step_ms_measured, "step_ms_measured") / _pos(
+        step_ms_plain_measured, "step_ms_plain_measured"
+    )
+    plain = student_step_gflops(student_gflops, backward_factor)
+    with_backward = kd_step_gflops(
+        teacher_gflops, student_gflops, backward_factor, teacher_backward=True
+    )
+    if cache_used:
+        predicted_step = cached_step_gflops(
+            teacher_gflops, student_gflops, backward_factor, epochs
+        )
+        # For a cached run, amortize the teacher work over the cache's lifetime.
+        with_backward = plain + (with_backward - plain) / int(epochs)
+    else:
+        predicted_step = kd_step_gflops(teacher_gflops, student_gflops, backward_factor)
+    predicted = step_multiplier(predicted_step, plain)
+    predicted_backward = step_multiplier(with_backward, plain)
+    gap = abs(measured - predicted) / predicted
+    gap_backward = abs(measured - predicted_backward) / predicted_backward
+    agrees = gap <= tol
+    if agrees:
+        diagnosis = DIAG_AGREE
+    elif gap_backward <= tol:
+        diagnosis = DIAG_TEACHER_BACKWARD
+    elif measured > predicted:
+        diagnosis = DIAG_SLOW
+    else:
+        diagnosis = DIAG_FAST
+    return {
+        "measured": measured,
+        "predicted": predicted,
+        "predicted_teacher_backward": predicted_backward,
+        "gap": gap,
+        "gap_teacher_backward": gap_backward,
+        "agrees": agrees,
+        "diagnosis": diagnosis,
+        "tol": tol,
+        "cache_used": cache_used,
+    }
 
 
 def gain_pts(acc_kd: float, acc_plain: float,
              multiplier: float | None = None) -> dict[str, Any]:
-    pass
+    gain = float(acc_kd) - float(acc_plain)
+    extra = per_unit = None
+    if multiplier is not None:
+        if not math.isfinite(multiplier) or multiplier <= 1.0:
+            raise SchemaError("The compute multiplier must be finite and greater than one.")
+        extra = multiplier - 1.0
+        per_unit = gain / extra
+    return {"gain": gain, "multiplier": multiplier, "extra": extra, "per_unit": per_unit}
 
 
 def survives(gain: float, drop_plain_pts: float | None,
              drop_kd_pts: float | None,
              tol: float = 0.0) -> dict[str, Any]:
-    pass
+    if not math.isfinite(tol) or tol < 0.0:
+        raise SchemaError("The accuracy tolerance must be finite and non-negative.")
+    if drop_plain_pts is None or drop_kd_pts is None:
+        return {
+            "result": "unknown",
+            "gain": gain,
+            "differential": None,
+            "margin": None,
+            "why": "INT8 accuracy drops are needed for both students",
+        }
+    differential = drop_kd_pts - drop_plain_pts
+    margin = gain - differential
+    return {
+        "result": "pass" if margin > tol else "fail",
+        "gain": gain,
+        "differential": differential,
+        "margin": margin,
+        "why": (
+            f"gain {gain:.2f} points against a differential INT8 drop of "
+            f"{differential:.2f}, leaving {margin:.2f}"
+        ),
+    }
 
 
 def breakeven_table(gain: float,
                     differentials: Iterable[float]) -> list[dict[str, Any]]:
-    pass
+    rows = []
+    for differential in differentials:
+        margin = gain - differential
+        rows.append({"differential": differential, "margin": margin, "survives": margin > 0.0})
+    if not rows:
+        raise SchemaError("The breakeven table needs at least one differential drop.")
+    return rows
+
 
 def main(output_path: str | Path = "ledger_outputs.json") -> dict[str, Any]:
     """Run every function in ledger.py and save the outputs to a JSON file."""

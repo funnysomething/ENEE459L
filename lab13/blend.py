@@ -3,8 +3,12 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Sequence
 
-from schema import SchemaError
-from soft import log_softmax_at, softmax_at
+if __package__:
+    from .schema import REQUIRED_STAGE_C_EPOCH, SchemaError, _count, _need, _number
+    from .soft import log_softmax_at, softmax_at
+else:
+    from schema import REQUIRED_STAGE_C_EPOCH, SchemaError, _count, _need, _number
+    from soft import log_softmax_at, softmax_at
 
 # How far a declared alpha may sit from the balancing alpha before Stage C
 # stops calling them the same choice. Two percentage points: tighter than that
@@ -191,21 +195,98 @@ def balancing_alpha_table(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]
 def terms_at(teacher_logits: Sequence[float], student_logits: Sequence[float],
              label_index: int, T: float,
              tsq: bool = True) -> dict[str, Any]:
-    pass
+    divergence = soft_term(teacher_logits, student_logits, T, tsq=False)
+    factor = tsq_factor(T)
+    soft = divergence * factor if tsq else divergence
+    hard = hard_term(student_logits, label_index)
+    return {
+        "soft": soft,
+        "hard": hard,
+        "kl": divergence,
+        "tsq": factor,
+        "tsq_applied": tsq,
+        "ratio": term_ratio(soft, hard),
+        "T": float(T),
+    }
+
+
+def _epoch_ratios(rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    results = []
+    for i, row in enumerate(rows):
+        label = f"epoch row {i}"
+        _need(row, REQUIRED_STAGE_C_EPOCH, label)
+        epoch = _count(row["epoch"], f"{label} epoch")
+        soft = _number(row["soft"], f"{label} soft")
+        hard = _number(row["hard"], f"{label} hard")
+        if not math.isfinite(soft) or not math.isfinite(hard):
+            raise SchemaError(f"{label} must have finite loss terms.")
+        results.append({
+            "epoch": epoch, "soft": soft, "hard": hard,
+            "ratio": term_ratio(soft, hard),
+        })
+    return results
 
 
 def epoch_terms(rows: Iterable[dict[str, Any]],
                 alpha: float) -> list[dict[str, Any]]:
-    pass
+    results = _epoch_ratios(rows)
+    if not results:
+        raise SchemaError("The epoch table needs at least one row.")
+    for row in results:
+        parts = split(row["soft"], row["hard"], alpha)
+        row.update({key: parts[key] for key in ("soft_share", "hard_share", "total", "even")})
+        row["balancing"] = balancing_alpha(row["soft"], row["hard"])
+    return results
 
 
 def ratio_trend(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    pass
+    epochs = _epoch_ratios(rows)
+    if len(epochs) < 2:
+        raise SchemaError("The ratio trend needs at least two epoch records.")
+    ratios = [row["ratio"] for row in epochs]
+    first, last = ratios[0], ratios[-1]
+    if last < first:
+        direction = "toward the labels"
+    elif last > first:
+        direction = "toward the teacher"
+    else:
+        direction = "flat"
+    pairs = list(zip(ratios, ratios[1:]))
+    monotone = all(a <= b for a, b in pairs) or all(a >= b for a, b in pairs)
+    peak = max(epochs, key=lambda row: row["ratio"])
+    trough = min(epochs, key=lambda row: row["ratio"])
+    return {
+        "n": len(epochs),
+        "first": first,
+        "last": last,
+        "change": last - first,
+        "factor": last / first if first > 0.0 else None,
+        "direction": direction,
+        "monotone": monotone,
+        "max": peak["ratio"],
+        "max_epoch": peak["epoch"],
+        "min": trough["ratio"],
+        "min_epoch": trough["epoch"],
+    }
 
 
 def alpha_matches_split(alpha: float, soft: float, hard: float,
                         tol: float = SPLIT_TOL) -> dict[str, Any]:
-    pass
+    if not math.isfinite(tol) or tol < 0.0:
+        raise SchemaError("The share tolerance must be finite and non-negative.")
+    parts = split(soft, hard, alpha)
+    balancing = balancing_alpha(soft, hard)
+    gap = abs(parts["soft_share"] - ASSUMED_SHARE)
+    return {
+        "matches": gap <= tol,
+        "declared": parts["alpha"],
+        "balancing": balancing,
+        "gap": gap,
+        "soft_share": parts["soft_share"],
+        "assumed_share": ASSUMED_SHARE,
+        "tol": tol,
+    }
+
 
 def main(output_path: str | Path = "blend_outputs.json") -> dict[str, Any]:
     """Run every function in blend.py and save the outputs to a JSON file."""

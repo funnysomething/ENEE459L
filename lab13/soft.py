@@ -4,7 +4,10 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Sequence
 
-from schema import TEMPERATURES_MIN, SchemaError
+if __package__:
+    from .schema import TEMPERATURES_MIN, SchemaError
+else:
+    from schema import TEMPERATURES_MIN, SchemaError
 
 import json
 from pathlib import Path
@@ -185,23 +188,52 @@ def same_picture(gap_a: float, t_a: float, gap_b: float,
     }
 
 
+def _top_k_indices(probs: Sequence[float], k: int) -> list[int]:
+    if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= len(probs):
+        raise SchemaError(f"k must be an integer from 1 to {len(probs)}, got {k!r}.")
+    # A stable sort retains the original order among tied probabilities.
+    return sorted(range(len(probs)), key=probs.__getitem__, reverse=True)[:k]
+
+
 def top_k_mass(probs: Sequence[float], k: int) -> float:
-    pass
+    return sum(float(probs[i]) for i in _top_k_indices(probs, k))
 
 
 def truncate_top_k(probs: Sequence[float], k: int) -> dict[str, Any]:
-    pass
+    kept = _top_k_indices(probs, k)
+    mass = sum(float(probs[i]) for i in kept)
+    if mass <= 0.0:
+        raise SchemaError("The retained probabilities must have positive mass.")
+    truncated = [0.0] * len(probs)
+    for i in kept:
+        truncated[i] = float(probs[i]) / mass
+    return {
+        "probs": truncated,
+        "kept": kept,
+        "mass_kept": mass,
+        "renormalised": not math.isclose(mass, 1.0),
+    }
 
 
 def temperature_row(logits: Sequence[float], T: float, label_index: int,
                     k: int) -> dict[str, Any]:
-    pass
+    probs = softmax_at(logits, T)
+    return {
+        "temperature": float(T),
+        "probs": probs,
+        "wrong_mass": wrong_class_mass(probs, label_index),
+        "entropy": entropy(probs),
+        "top_k_mass": top_k_mass(probs, k),
+    }
 
 
 def temperature_table(logits: Sequence[float],
                       temperatures: Iterable[float], label_index: int,
                       k: int) -> list[dict[str, Any]]:
-    pass
+    rows = [temperature_row(logits, T, label_index, k) for T in temperatures]
+    if not rows:
+        raise SchemaError("The temperature table needs at least one temperature.")
+    return rows
 
 
 def main(output_path: str | Path = "soft_outputs.json") -> dict[str, Any]:
